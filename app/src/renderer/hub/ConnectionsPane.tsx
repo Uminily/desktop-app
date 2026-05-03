@@ -38,6 +38,7 @@ export function ConnectionsPane({ embedded }: ConnectionsPaneProps): React.React
     const api = window.electronAPI?.chromeImport;
     if (!api) return null;
     return {
+      detectBrowsers: api.detectBrowsers,
       detectProfiles: api.detectProfiles,
       importCookies: api.importCookies,
       listCookies: api.listCookies,

@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { mainLogger } from '../logger';
+import {
+  type BrowserId,
+  type PathOpts,
+  getBrowserDescriptor,
+  resolveBrowserUserDataDir,
+} from './browsers';
 
 export interface ChromeProfile {
   directory: string;
@@ -12,50 +17,27 @@ export interface ChromeProfile {
 
 type Platform = NodeJS.Platform;
 
-interface ChromePathOptions {
-  platform?: Platform;
-  env?: NodeJS.ProcessEnv;
-  homedir?: string;
-}
+type ChromePathOptions = PathOpts;
 
+/** @deprecated kept for back-compat with existing tests/callers. Use
+ *  `getBrowserUserDataDirCandidates(browserId, opts)` to target a specific
+ *  Chromium-family browser. */
 export function getChromeUserDataDirCandidates(opts: ChromePathOptions = {}): string[] {
-  const platform = opts.platform ?? process.platform;
-  const env = opts.env ?? process.env;
-  const home = opts.homedir ?? os.homedir();
-  const pathMod = platform === 'win32' ? path.win32 : path;
-
-  if (platform === 'darwin') {
-    return [
-      pathMod.join(home, 'Library', 'Application Support', 'Google', 'Chrome'),
-      pathMod.join(home, 'Library', 'Application Support', 'Chromium'),
-      pathMod.join(home, 'Library', 'Application Support', 'Google', 'Chrome Canary'),
-    ];
-  }
-
-  if (platform === 'win32') {
-    const localAppData = env.LOCALAPPDATA ?? pathMod.join(home, 'AppData', 'Local');
-    return [
-      pathMod.join(localAppData, 'Google', 'Chrome', 'User Data'),
-      pathMod.join(localAppData, 'Google', 'Chrome SxS', 'User Data'),
-      pathMod.join(localAppData, 'Chromium', 'User Data'),
-    ];
-  }
-
-  const configHome = env.XDG_CONFIG_HOME ?? pathMod.join(home, '.config');
-  return [
-    pathMod.join(configHome, 'google-chrome'),
-    pathMod.join(configHome, 'google-chrome-beta'),
-    pathMod.join(configHome, 'google-chrome-unstable'),
-    pathMod.join(configHome, 'chromium'),
-  ];
+  return getBrowserUserDataDirCandidates('chrome', opts);
 }
 
+export function getBrowserUserDataDirCandidates(
+  browserId: BrowserId,
+  opts: ChromePathOptions = {},
+): string[] {
+  return getBrowserDescriptor(browserId).userDataCandidates(opts);
+}
+
+/** @deprecated — use `resolveBrowserUserDataDir(browserId, opts)`. */
 export function getChromeUserDataDir(opts: ChromePathOptions = {}): string {
-  const candidates = getChromeUserDataDirCandidates(opts);
-  for (const candidate of candidates) {
-    if (fs.existsSync(path.join(candidate, 'Local State'))) return candidate;
-  }
-  return candidates[0];
+  const resolved = resolveBrowserUserDataDir('chrome', opts);
+  if (resolved) return resolved;
+  return getBrowserUserDataDirCandidates('chrome', opts)[0];
 }
 
 function hasCookieStore(userDataDir: string, profileDir: string): boolean {
@@ -65,25 +47,40 @@ function hasCookieStore(userDataDir: string, profileDir: string): boolean {
   ].some((cookiePath) => fs.existsSync(cookiePath));
 }
 
-export function resolveChromeProfilePath(profileDir: string, opts: ChromePathOptions = {}): string {
-  const platform = opts.platform ?? process.platform;
+/** Resolves a user-supplied profile directory name (e.g. "Default", "Profile 1")
+ *  to an absolute path, refusing anything that would escape the browser's
+ *  User Data dir (e.g. "..", absolute paths). */
+export function resolveBrowserProfilePath(
+  browserId: BrowserId,
+  profileDir: string,
+  opts: ChromePathOptions = {},
+): string {
+  const platform: Platform = opts.platform ?? process.platform;
   const pathMod = platform === 'win32' ? path.win32 : path;
   if (!profileDir || pathMod.isAbsolute(profileDir)) {
-    throw new Error('Invalid Chrome profile directory');
+    throw new Error('Invalid browser profile directory');
   }
-  const userDataDir = getChromeUserDataDir(opts);
+  const userDataDir = resolveBrowserUserDataDir(browserId, opts)
+    ?? getBrowserUserDataDirCandidates(browserId, opts)[0];
   const resolved = pathMod.resolve(userDataDir, profileDir);
   const root = pathMod.resolve(userDataDir);
   if (resolved !== root && resolved.startsWith(root + pathMod.sep)) return resolved;
-  throw new Error('Invalid Chrome profile directory');
+  throw new Error('Invalid browser profile directory');
 }
 
-export function detectChromeProfiles(): ChromeProfile[] {
-  const chromeUserDataDir = getChromeUserDataDir();
-  const localStatePath = path.join(chromeUserDataDir, 'Local State');
+/** @deprecated — use `resolveBrowserProfilePath(browserId, profileDir, opts)`. */
+export function resolveChromeProfilePath(profileDir: string, opts: ChromePathOptions = {}): string {
+  return resolveBrowserProfilePath('chrome', profileDir, opts);
+}
+
+export function detectBrowserProfiles(browserId: BrowserId): ChromeProfile[] {
+  const userDataDir = resolveBrowserUserDataDir(browserId)
+    ?? getBrowserUserDataDirCandidates(browserId)[0];
+  const localStatePath = path.join(userDataDir, 'Local State');
 
   if (!fs.existsSync(localStatePath)) {
-    mainLogger.warn('chromeImport.detectProfiles.noLocalState', {
+    mainLogger.warn('browserImport.detectProfiles.noLocalState', {
+      browserId,
       path: localStatePath,
     });
     return [];
@@ -104,7 +101,8 @@ export function detectChromeProfiles(): ChromeProfile[] {
     const raw = fs.readFileSync(localStatePath, 'utf-8');
     localState = JSON.parse(raw);
   } catch (err) {
-    mainLogger.error('chromeImport.detectProfiles.parseError', {
+    mainLogger.error('browserImport.detectProfiles.parseError', {
+      browserId,
       error: (err as Error).message,
     });
     return [];
@@ -112,15 +110,21 @@ export function detectChromeProfiles(): ChromeProfile[] {
 
   const infoCache = localState?.profile?.info_cache;
   if (!infoCache) {
-    mainLogger.warn('chromeImport.detectProfiles.noInfoCache');
+    // Some Chromium forks (notably single-profile-by-default builds) lack
+    // info_cache but still have a `Default` profile dir. Surface it so the
+    // user has at least one entry to sync.
+    if (hasCookieStore(userDataDir, 'Default')) {
+      return [{ directory: 'Default', name: 'Default', email: '', avatarIcon: '' }];
+    }
+    mainLogger.warn('browserImport.detectProfiles.noInfoCache', { browserId });
     return [];
   }
 
   const profiles: ChromeProfile[] = [];
 
   for (const [dir, info] of Object.entries(infoCache)) {
-    if (!hasCookieStore(chromeUserDataDir, dir)) {
-      mainLogger.debug('chromeImport.detectProfiles.noCookiesDb', { dir });
+    if (!hasCookieStore(userDataDir, dir)) {
+      mainLogger.debug('browserImport.detectProfiles.noCookiesDb', { browserId, dir });
       continue;
     }
 
@@ -132,10 +136,16 @@ export function detectChromeProfiles(): ChromeProfile[] {
     });
   }
 
-  mainLogger.info('chromeImport.detectProfiles.ok', {
+  mainLogger.info('browserImport.detectProfiles.ok', {
+    browserId,
     profileCount: profiles.length,
     directories: profiles.map((p) => p.directory),
   });
 
   return profiles;
+}
+
+/** @deprecated — defaults to Chrome. Call `detectBrowserProfiles(browserId)`. */
+export function detectChromeProfiles(): ChromeProfile[] {
+  return detectBrowserProfiles('chrome');
 }

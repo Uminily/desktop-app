@@ -17,14 +17,27 @@ export interface CookieImportResult {
   errorReasons: Record<string, number>;
 }
 
+export interface InstalledBrowser {
+  id: 'chrome' | 'chrome-canary' | 'chromium' | 'comet' | 'brave' | 'vivaldi';
+  displayName: string;
+}
+
 const onboardingAPI = {
   platform: process.platform,
 
-  detectChromeProfiles: (): Promise<ChromeProfile[]> =>
-    ipcRenderer.invoke('chrome-import:detect-profiles'),
+  detectInstalledBrowsers: (): Promise<InstalledBrowser[]> =>
+    ipcRenderer.invoke('chrome-import:detect-browsers'),
 
-  importChromeProfileCookies: (profileDir: string): Promise<CookieImportResult> =>
-    ipcRenderer.invoke('chrome-import:import-cookies', profileDir),
+  detectChromeProfiles: (browserId?: string): Promise<ChromeProfile[]> =>
+    ipcRenderer.invoke('chrome-import:detect-profiles', browserId),
+
+  importChromeProfileCookies: (
+    browserIdOrProfileDir: string,
+    maybeProfileDir?: string,
+  ): Promise<CookieImportResult> =>
+    typeof maybeProfileDir === 'string'
+      ? ipcRenderer.invoke('chrome-import:import-cookies', browserIdOrProfileDir, maybeProfileDir)
+      : ipcRenderer.invoke('chrome-import:import-cookies', browserIdOrProfileDir),
 
   listSessionCookies: (): Promise<Array<{
     name: string;

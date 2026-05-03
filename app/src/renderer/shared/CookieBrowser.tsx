@@ -42,9 +42,15 @@ export interface CookieBrowserSyncRecord {
   updated_domain_count?: number;
 }
 
+export interface CookieBrowserInstalledBrowser {
+  id: string;
+  displayName: string;
+}
+
 export interface CookieBrowserApi {
-  detectProfiles: () => Promise<CookieBrowserProfile[]>;
-  importCookies: (profileDir: string) => Promise<CookieBrowserImportResult>;
+  detectBrowsers?: () => Promise<CookieBrowserInstalledBrowser[]>;
+  detectProfiles: (browserId?: string) => Promise<CookieBrowserProfile[]>;
+  importCookies: (browserId: string, profileDir: string) => Promise<CookieBrowserImportResult>;
   listCookies: () => Promise<CookieBrowserCookie[]>;
   getSyncs: () => Promise<Record<string, CookieBrowserSyncRecord>>;
 }
@@ -100,7 +106,12 @@ function relativeTime(iso: string): string {
   return `${Math.floor(mo / 12)}y ago`;
 }
 
+const DEFAULT_BROWSER_ID = 'chrome';
+
 export function CookieBrowser({ api, hideHeader }: Props): React.ReactElement {
+  const [browsers, setBrowsers] = useState<CookieBrowserInstalledBrowser[]>([]);
+  const [selectedBrowserId, setSelectedBrowserId] = useState<string>(DEFAULT_BROWSER_ID);
+
   const [profiles, setProfiles] = useState<CookieBrowserProfile[]>([]);
   const [profilesLoading, setProfilesLoading] = useState(false);
   const [profilesError, setProfilesError] = useState<string | null>(null);
@@ -143,22 +154,39 @@ export function CookieBrowser({ api, hideHeader }: Props): React.ReactElement {
     }
   }, [api]);
 
-  const refreshProfiles = useCallback(async () => {
+  const refreshBrowsers = useCallback(async () => {
+    if (!api.detectBrowsers) return;
+    try {
+      const list = await api.detectBrowsers();
+      setBrowsers(list);
+      // Auto-select the first installed browser when nothing is selected yet,
+      // or when the previously-selected one disappeared (e.g. user uninstalled).
+      if (list.length > 0) {
+        setSelectedBrowserId((prev) => list.some((b) => b.id === prev) ? prev : list[0].id);
+      }
+    } catch (err) {
+      console.error('[CookieBrowser] detectBrowsers failed', err);
+    }
+  }, [api]);
+
+  const refreshProfiles = useCallback(async (browserIdOverride?: string) => {
     setProfilesLoading(true);
     setProfilesError(null);
+    const browserId = browserIdOverride ?? selectedBrowserId;
     try {
-      const list = await api.detectProfiles();
+      const list = await api.detectProfiles(browserId);
       setProfiles(list);
       setHasLoadedProfiles(true);
       if (list.length === 0) {
-        setProfilesError('No Chrome profiles detected. Sign in to Chrome first, then refresh.');
+        const name = browsers.find((b) => b.id === browserId)?.displayName ?? 'this browser';
+        setProfilesError(`No profiles detected for ${name}. Sign in first, then refresh.`);
       }
     } catch (err) {
-      setProfilesError((err as Error).message ?? 'Failed to read Chrome profiles');
+      setProfilesError((err as Error).message ?? 'Failed to read browser profiles');
     } finally {
       setProfilesLoading(false);
     }
-  }, [api]);
+  }, [api, selectedBrowserId, browsers]);
 
   const refreshSyncs = useCallback(async () => {
     try {
@@ -169,20 +197,30 @@ export function CookieBrowser({ api, hideHeader }: Props): React.ReactElement {
     }
   }, [api]);
 
-  // Initial load: cookies, profiles, and persisted sync history. Auto-running
-  // detectProfiles avoids the "no Chrome profile registered" empty state on
-  // every reopen — the user shouldn't have to click Detect every time.
+  // Initial load: browsers, cookies, and persisted sync history. We
+  // intentionally don't refresh profiles here — that runs in a separate effect
+  // keyed on selectedBrowserId so switching browsers re-runs detection.
   useEffect(() => {
+    void refreshBrowsers();
     void refreshCookies();
-    void refreshProfiles();
     void refreshSyncs();
-  }, [refreshCookies, refreshProfiles, refreshSyncs]);
+  }, [refreshBrowsers, refreshCookies, refreshSyncs]);
+
+  // Auto-detect profiles whenever the selected browser changes. This both
+  // covers initial load (after refreshBrowsers picks one) and tab-switching.
+  useEffect(() => {
+    void refreshProfiles(selectedBrowserId);
+  // refreshProfiles depends on `browsers` for error messages — we deliberately
+  // don't list it here because we only want to re-fetch on browser-id change,
+  // not when the browser list re-renders identically.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedBrowserId]);
 
   const handleSync = useCallback(async (profileDir: string) => {
     setSyncingProfile(profileDir);
     setSyncError(null);
     try {
-      await api.importCookies(profileDir);
+      await api.importCookies(selectedBrowserId, profileDir);
       // Slight delay so the writes have flushed before we re-list.
       setTimeout(() => { void refreshCookies(); }, REFRESH_AFTER_SYNC_MS);
       // Pull the freshly-persisted record (timestamp + counts) from main.
@@ -192,7 +230,7 @@ export function CookieBrowser({ api, hideHeader }: Props): React.ReactElement {
     } finally {
       setSyncingProfile(null);
     }
-  }, [api, refreshCookies, refreshSyncs]);
+  }, [api, selectedBrowserId, refreshCookies, refreshSyncs]);
 
   // Collapse the cookie list into one entry per unique domain. The raw list is
   // 5–10× longer (each site sets multiple cookies); the user just wants to see
@@ -222,23 +260,41 @@ export function CookieBrowser({ api, hideHeader }: Props): React.ReactElement {
         <div className="cb-header">
           <span className="cb-title">Browser cookies</span>
           <p className="cb-subtitle">
-            Sync cookies from a local Chrome profile so signed-in sites (Gmail, GitHub, internal tools) work in agent sessions without re-logging-in. Re-run anytime your local Chrome session changes.
+            Sync cookies from a local browser profile so signed-in sites (Gmail, GitHub, internal tools) work in agent sessions without re-logging-in. Re-run anytime your local browser session changes.
           </p>
         </div>
       )}
 
       <div className="cb-section">
         <div className="cb-section-head">
-          <span className="cb-section-title">Chrome profiles</span>
+          <span className="cb-section-title">Browser profiles</span>
           <button
             type="button"
             className="cb-btn cb-btn--ghost"
-            onClick={refreshProfiles}
+            onClick={() => refreshProfiles()}
             disabled={profilesLoading}
           >
             {profilesLoading ? 'Detecting…' : hasLoadedProfiles ? 'Refresh' : 'Detect'}
           </button>
         </div>
+
+        {browsers.length > 1 && (
+          <div className="cb-browser-tabs" role="tablist" aria-label="Select browser">
+            {browsers.map((b) => (
+              <button
+                key={b.id}
+                type="button"
+                role="tab"
+                aria-selected={b.id === selectedBrowserId}
+                className={`cb-browser-tab${b.id === selectedBrowserId ? ' is-active' : ''}`}
+                onClick={() => setSelectedBrowserId(b.id)}
+                disabled={syncingProfile !== null}
+              >
+                {b.displayName}
+              </button>
+            ))}
+          </div>
+        )}
 
         {profilesError && <p className="cb-error">{profilesError}</p>}
 
@@ -246,7 +302,7 @@ export function CookieBrowser({ api, hideHeader }: Props): React.ReactElement {
           <ul className="cb-profile-list">
             {profiles.map((p) => {
               const isSyncing = syncingProfile === p.directory;
-              const record = syncRecords[p.directory];
+              const record = syncRecords[`${selectedBrowserId}:${p.directory}`];
               const hue = avatarHueFor(p.email || p.name || p.directory);
               return (
                 <li key={p.directory} className="cb-profile">
@@ -331,7 +387,7 @@ export function CookieBrowser({ api, hideHeader }: Props): React.ReactElement {
           ) : visibleDomains.length === 0 ? (
             <div className="cb-empty">
               {cookies.length === 0
-                ? 'No cookies yet. Sync a Chrome profile to import them.'
+                ? 'No cookies yet. Sync a browser profile to import them.'
                 : 'No domains match your filter.'}
             </div>
           ) : (

@@ -262,9 +262,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
     },
   },
   chromeImport: {
-    detectProfiles: (): Promise<Array<{ directory: string; name: string; email: string; avatarIcon: string }>> =>
-      ipcRenderer.invoke('chrome-import:detect-profiles'),
-    importCookies: (profileDir: string): Promise<{
+    detectBrowsers: (): Promise<Array<{
+      id: 'chrome' | 'chrome-canary' | 'chromium' | 'comet' | 'brave' | 'vivaldi';
+      displayName: string;
+    }>> => ipcRenderer.invoke('chrome-import:detect-browsers'),
+    detectProfiles: (browserId?: string): Promise<Array<{ directory: string; name: string; email: string; avatarIcon: string }>> =>
+      ipcRenderer.invoke('chrome-import:detect-profiles', browserId),
+    importCookies: (
+      browserIdOrProfileDir: string,
+      maybeProfileDir?: string,
+    ): Promise<{
       total: number;
       imported: number;
       failed: number;
@@ -272,7 +279,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
       domains: string[];
       failedDomains: string[];
       errorReasons: Record<string, number>;
-    }> => ipcRenderer.invoke('chrome-import:import-cookies', profileDir),
+    }> => typeof maybeProfileDir === 'string'
+      ? ipcRenderer.invoke('chrome-import:import-cookies', browserIdOrProfileDir, maybeProfileDir)
+      : ipcRenderer.invoke('chrome-import:import-cookies', browserIdOrProfileDir),
     listCookies: (): Promise<Array<{
       name: string;
       domain: string;

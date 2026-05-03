@@ -13,6 +13,11 @@ interface ChromeProfile {
   avatarIcon: string;
 }
 
+interface InstalledBrowser {
+  id: 'chrome' | 'chrome-canary' | 'chromium' | 'comet' | 'brave' | 'vivaldi';
+  displayName: string;
+}
+
 interface CookieImportResult {
   total: number;
   imported: number;
@@ -26,8 +31,9 @@ interface CookieImportResult {
 declare global {
   interface Window {
     onboardingAPI: {
-      detectChromeProfiles: () => Promise<ChromeProfile[]>;
-      importChromeProfileCookies: (profileDir: string) => Promise<CookieImportResult>;
+      detectInstalledBrowsers: () => Promise<InstalledBrowser[]>;
+      detectChromeProfiles: (browserId?: string) => Promise<ChromeProfile[]>;
+      importChromeProfileCookies: (browserId: string, profileDir: string) => Promise<CookieImportResult>;
       listSessionCookies: () => Promise<Array<{
         name: string;
         domain: string;
@@ -258,10 +264,15 @@ export function OnboardingApp() {
     window.onboardingAPI.capture?.('onboarding_step_viewed', { step });
   }, [step]);
 
+  const [browsers, setBrowsers] = useState<InstalledBrowser[]>([]);
+  const [selectedBrowserId, setSelectedBrowserId] = useState<InstalledBrowser['id']>('chrome');
+  const [browserPickerOpen, setBrowserPickerOpen] = useState(false);
+
   const [profiles, setProfiles] = useState<ChromeProfile[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(true);
   const [importing, setImporting] = useState<string | null>(null);
   const [importedProfile, setImportedProfile] = useState<ChromeProfile | null>(null);
+  const [importedBrowser, setImportedBrowser] = useState<InstalledBrowser | null>(null);
   const [importResult, setImportResult] = useState<CookieImportResult | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
 
@@ -481,31 +492,52 @@ export function OnboardingApp() {
   const [pillOpen, setPillOpen] = useState(false);
   const platform = window.onboardingAPI.platform;
 
+  // Discover every Chromium-family browser installed locally so we can let
+  // the user pick the one they actually use (Chrome, Comet, Brave, …).
+  // We default to whichever one comes first; Chrome wins if it's installed.
   useEffect(() => {
-    window.onboardingAPI.detectChromeProfiles().then((p) => {
+    window.onboardingAPI.detectInstalledBrowsers().then((list) => {
+      setBrowsers(list);
+      if (list.length > 0) {
+        setSelectedBrowserId((prev) => list.some((b) => b.id === prev) ? prev : list[0].id);
+      }
+    }).catch((err) => {
+      console.error('[onboarding] detectInstalledBrowsers failed', err);
+    });
+  }, []);
+
+  // Refetch profiles whenever the selected browser changes — both initial
+  // pick and explicit user switch via the modal.
+  useEffect(() => {
+    setLoadingProfiles(true);
+    window.onboardingAPI.detectChromeProfiles(selectedBrowserId).then((p) => {
       setProfiles(p);
       setLoadingProfiles(false);
     }).catch((err) => {
       console.error('[onboarding] detectProfiles failed', err);
       setLoadingProfiles(false);
     });
-  }, []);
+  }, [selectedBrowserId]);
+
+  const selectedBrowser = browsers.find((b) => b.id === selectedBrowserId) ?? null;
 
   const handleImportProfile = useCallback(async (profileDir: string) => {
     setImporting(profileDir);
     setImportError(null);
     setImportResult(null);
     setImportedProfile(null);
+    setImportedBrowser(null);
     try {
-      const result = await window.onboardingAPI.importChromeProfileCookies(profileDir);
+      const result = await window.onboardingAPI.importChromeProfileCookies(selectedBrowserId, profileDir);
       setImportResult(result);
       setImportedProfile(profiles.find((p) => p.directory === profileDir) ?? null);
+      setImportedBrowser(selectedBrowser);
     } catch (err) {
       setImportError((err as Error).message);
     } finally {
       setImporting(null);
     }
-  }, [profiles]);
+  }, [profiles, selectedBrowserId, selectedBrowser]);
 
   const handleSkipProfile = useCallback(() => setStep('apikey'), []);
 
@@ -722,19 +754,33 @@ export function OnboardingApp() {
           <div className="step-panel">
             <div className="step-title-row">
               <img className="step-title-icon" src={chromeLogo} alt="" />
-              <h1 className="step-title">Import Chrome Profile</h1>
+              <h1 className="step-title">Import browser profile</h1>
             </div>
             <p className="step-subtitle">
-              Import your cookies so agents can browse as you, or start fresh.
+              Import your cookies from {selectedBrowser?.displayName ?? 'your browser'} so agents can browse as you, or start fresh.
             </p>
 
+            {browsers.length > 1 && !importResult && (
+              <div className="browser-picker-row">
+                <span className="browser-picker-label">Browser:</span>
+                <button
+                  type="button"
+                  className="browser-picker-trigger"
+                  onClick={() => setBrowserPickerOpen(true)}
+                >
+                  {selectedBrowser?.displayName ?? 'Select…'}
+                  <span aria-hidden="true" className="browser-picker-chevron">▾</span>
+                </button>
+              </div>
+            )}
+
             {loadingProfiles && (
-              <div className="profile-loading">Detecting Chrome profiles...</div>
+              <div className="profile-loading">Detecting profiles…</div>
             )}
 
             {!loadingProfiles && profiles.length === 0 && (
               <div className="profile-empty">
-                <p>No Chrome profiles found.</p>
+                <p>No profiles found for {selectedBrowser?.displayName ?? 'this browser'}.</p>
                 <button className="btn btn-primary" onClick={handleSkipProfile}>
                   Continue without import
                 </button>
@@ -802,6 +848,7 @@ export function OnboardingApp() {
                         <div className="profile-email">{importedProfile.email}</div>
                       )}
                       <div className="import-summary-meta">
+                        {importedBrowser ? `${importedBrowser.displayName} · ` : ''}
                         {importResult.imported.toLocaleString()} cookies · {importResult.domains.length} domains
                       </div>
                     </div>
@@ -1184,6 +1231,47 @@ export function OnboardingApp() {
           />
         )}
       </div>
+
+      {browserPickerOpen && (
+        <div className="browser-picker-backdrop" onClick={() => setBrowserPickerOpen(false)}>
+          <div
+            className="browser-picker-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Choose a browser to import from"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="browser-picker-modal-title">Choose a browser</div>
+            <div className="browser-picker-modal-sub">
+              Pick which installed browser to import cookies from.
+            </div>
+            <ul className="browser-picker-list">
+              {browsers.map((b) => (
+                <li key={b.id}>
+                  <button
+                    type="button"
+                    className={`browser-picker-option${b.id === selectedBrowserId ? ' is-active' : ''}`}
+                    onClick={() => {
+                      setSelectedBrowserId(b.id);
+                      setBrowserPickerOpen(false);
+                    }}
+                  >
+                    <span className="browser-picker-option-name">{b.displayName}</span>
+                    {b.id === selectedBrowserId && <span className="browser-picker-option-check">✓</span>}
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <button
+              type="button"
+              className="browser-picker-cancel"
+              onClick={() => setBrowserPickerOpen(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       {testResult && (
         <div className={`toast ${testResult.success ? 'toast-success' : 'toast-error'}`}>

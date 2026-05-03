@@ -125,9 +125,15 @@ interface ChromeProfileSyncRecord {
   updated_domain_count?: number;
 }
 
+interface InstalledBrowserSummary {
+  id: 'chrome' | 'chrome-canary' | 'chromium' | 'comet' | 'brave' | 'vivaldi';
+  displayName: string;
+}
+
 interface ElectronChromeImportAPI {
-  detectProfiles: () => Promise<ChromeProfileSummary[]>;
-  importCookies: (profileDir: string) => Promise<CookieImportResult>;
+  detectBrowsers: () => Promise<InstalledBrowserSummary[]>;
+  detectProfiles: (browserId?: string) => Promise<ChromeProfileSummary[]>;
+  importCookies: (browserId: string, profileDir: string) => Promise<CookieImportResult>;
   listCookies: () => Promise<SessionCookieSummary[]>;
   getSyncs: () => Promise<Record<string, ChromeProfileSyncRecord>>;
 }

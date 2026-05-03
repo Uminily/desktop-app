@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -7,15 +6,15 @@ import net from 'node:net';
 import { session } from 'electron';
 import WebSocket from 'ws';
 import { mainLogger } from '../logger';
-import { resolveChromeProfilePath } from './profiles';
+import { resolveBrowserProfilePath } from './profiles';
+import {
+  type BrowserId,
+  type PathOpts,
+  findBrowserBinary,
+  getBrowserDescriptor,
+} from './browsers';
 
-type Platform = NodeJS.Platform;
-
-interface ChromeBinaryOptions {
-  platform?: Platform;
-  env?: NodeJS.ProcessEnv;
-  homedir?: string;
-}
+type ChromeBinaryOptions = PathOpts;
 
 const SKIP_DIRS = new Set([
   'Service Worker', 'Extensions', 'IndexedDB', 'Local Extension Settings',
@@ -29,74 +28,22 @@ const SKIP_FILES = new Set([
 const CDP_STARTUP_TIMEOUT_MS = 15000;
 const CDP_COOKIE_TIMEOUT_MS = 10000;
 
-function executableNames(name: string, platform: Platform): string[] {
-  if (platform !== 'win32') return [name];
-  const lower = name.toLowerCase();
-  return lower.endsWith('.exe') ? [name] : [name, `${name}.exe`];
-}
-
-function findOnPath(names: string[], env: NodeJS.ProcessEnv, platform: Platform): string | null {
-  const pathValue = platform === 'win32' ? env.Path ?? env.PATH ?? '' : env.PATH ?? '';
-  const delimiter = platform === 'win32' ? ';' : ':';
-  const pathMod = platform === 'win32' ? path.win32 : path;
-  for (const dir of pathValue.split(delimiter).filter(Boolean)) {
-    for (const name of names) {
-      const candidate = pathMod.join(dir, name);
-      if (fs.existsSync(candidate)) return candidate;
-    }
-  }
-  return null;
-}
-
+/** @deprecated — kept for the back-compat unit test that still exercises the
+ *  Chrome-specific candidate list. Use `getBrowserDescriptor(id).binaryCandidates(opts)`. */
 export function chromeBinaryCandidates(opts: ChromeBinaryOptions = {}): string[] {
-  const platform = opts.platform ?? process.platform;
-  const env = opts.env ?? process.env;
-  const home = opts.homedir ?? os.homedir();
-  const pathMod = platform === 'win32' ? path.win32 : path;
-
-  if (platform === 'darwin') {
-    return [
-      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-      '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
-      '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    ];
-  }
-
-  if (platform === 'win32') {
-    const localAppData = env.LOCALAPPDATA ?? pathMod.join(home, 'AppData', 'Local');
-    const programFiles = env.ProgramFiles ?? 'C:\\Program Files';
-    const programFilesX86 = env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
-    return [
-      pathMod.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      pathMod.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      pathMod.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      pathMod.join(localAppData, 'Google', 'Chrome SxS', 'Application', 'chrome.exe'),
-      pathMod.join(programFiles, 'Chromium', 'Application', 'chrome.exe'),
-    ];
-  }
-
-  return [
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/snap/bin/chromium',
-  ];
+  return getBrowserDescriptor('chrome').binaryCandidates(opts);
 }
 
+export function findBrowserBinaryOrThrow(browserId: BrowserId, opts: ChromeBinaryOptions = {}): string {
+  const found = findBrowserBinary(browserId, opts);
+  if (found) return found;
+  const desc = getBrowserDescriptor(browserId);
+  throw new Error(`${desc.displayName} not found. Install it to import cookies.`);
+}
+
+/** @deprecated — defaults to Chrome. Call `findBrowserBinaryOrThrow(browserId)`. */
 export function findChromeBinary(opts: ChromeBinaryOptions = {}): string {
-  const platform = opts.platform ?? process.platform;
-  const env = opts.env ?? process.env;
-  for (const p of chromeBinaryCandidates(opts)) {
-    if (fs.existsSync(p)) return p;
-  }
-  const onPath = findOnPath(
-    ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', ...executableNames('chrome', platform)],
-    env,
-    platform,
-  );
-  if (onPath) return onPath;
-  throw new Error('Chrome not found. Install Google Chrome to import cookies.');
+  return findBrowserBinaryOrThrow('chrome', opts);
 }
 
 async function getFreePort(): Promise<number> {
@@ -188,10 +135,14 @@ async function copyProfileToTemp(profilePath: string): Promise<string> {
   return tempDir;
 }
 
-async function launchChromeHeadless(tempUserDataDir: string, debugPort: number): Promise<ChildProcess> {
-  const chromeBin = findChromeBinary();
+async function launchChromeHeadless(
+  browserId: BrowserId,
+  tempUserDataDir: string,
+  debugPort: number,
+): Promise<ChildProcess> {
+  const chromeBin = findBrowserBinaryOrThrow(browserId);
 
-  mainLogger.info('chromeImport.launchChrome', { chromeBin, tempUserDataDir, debugPort });
+  mainLogger.info('browserImport.launchBrowser', { browserId, chromeBin, tempUserDataDir, debugPort });
 
   const proc = spawn(chromeBin, [
     '--headless=new',
@@ -276,10 +227,13 @@ async function getCookiesViaCdp(port: number): Promise<CdpCookie[]> {
   });
 }
 
-export async function importChromeProfileCookies(profileDir: string): Promise<CookieImportResult> {
-  mainLogger.info('chromeImport.importCookies.start', { profileDir });
+export async function importBrowserProfileCookies(
+  browserId: BrowserId,
+  profileDir: string,
+): Promise<CookieImportResult> {
+  mainLogger.info('browserImport.importCookies.start', { browserId, profileDir });
 
-  const profilePath = resolveChromeProfilePath(profileDir);
+  const profilePath = resolveBrowserProfilePath(browserId, profileDir);
   const tempDir = await copyProfileToTemp(profilePath);
   const debugPort = await getFreePort();
 
@@ -287,14 +241,15 @@ export async function importChromeProfileCookies(profileDir: string): Promise<Co
   let cookies: CdpCookie[];
 
   try {
-    proc = await launchChromeHeadless(tempDir, debugPort);
+    proc = await launchChromeHeadless(browserId, tempDir, debugPort);
     cookies = await getCookiesViaCdp(debugPort);
   } finally {
     if (proc) proc.kill();
     fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
 
-  mainLogger.info('chromeImport.importCookies.cookiesFetched', {
+  mainLogger.info('browserImport.importCookies.cookiesFetched', {
+    browserId,
     total: cookies.length,
   });
 
@@ -450,7 +405,8 @@ export async function importChromeProfileCookies(profileDir: string): Promise<Co
     updatedDomains,
   };
 
-  mainLogger.info('chromeImport.importCookies.done', {
+  mainLogger.info('browserImport.importCookies.done', {
+    browserId,
     total: result.total,
     imported: result.imported,
     failed: result.failed,
@@ -462,6 +418,11 @@ export async function importChromeProfileCookies(profileDir: string): Promise<Co
     updatedDomainCount: updatedDomains.length,
   });
   return result;
+}
+
+/** @deprecated — defaults to Chrome. Use `importBrowserProfileCookies(browserId, profileDir)`. */
+export function importChromeProfileCookies(profileDir: string): Promise<CookieImportResult> {
+  return importBrowserProfileCookies('chrome', profileDir);
 }
 
 export interface SessionCookie {

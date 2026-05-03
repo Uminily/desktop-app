@@ -123,13 +123,27 @@ export class AccountStore {
   }
 
   getChromeProfileSyncs(): Record<string, ChromeProfileSyncRecord> {
-    return this.load()?.chrome_profile_syncs ?? {};
+    const raw = this.load()?.chrome_profile_syncs ?? {};
+    // Legacy entries (pre-multi-browser support) used the bare profile dir as
+    // the key, e.g. "Default". Newer entries are namespaced by browser, e.g.
+    // "chrome:Default" or "comet:Default". We re-emit legacy keys as Chrome-
+    // namespaced ones so the UI can do a single lookup against the new shape
+    // without losing the user's historical sync timestamps.
+    const out: Record<string, ChromeProfileSyncRecord> = {};
+    for (const [key, value] of Object.entries(raw)) {
+      if (key.includes(':')) {
+        out[key] = value;
+      } else {
+        out[`chrome:${key}`] = value;
+      }
+    }
+    return out;
   }
 
-  recordChromeProfileSync(profileDir: string, summary: Omit<ChromeProfileSyncRecord, 'last_synced_at'>): void {
+  recordChromeProfileSync(syncKey: string, summary: Omit<ChromeProfileSyncRecord, 'last_synced_at'>): void {
     const existing = this.load() ?? {};
     const syncs = { ...(existing.chrome_profile_syncs ?? {}) };
-    syncs[profileDir] = { ...summary, last_synced_at: new Date().toISOString() };
+    syncs[syncKey] = { ...summary, last_synced_at: new Date().toISOString() };
     this.save({ ...existing, chrome_profile_syncs: syncs });
   }
 }
